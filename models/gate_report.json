@@ -1,0 +1,41 @@
+{
+  "shrinkage": 0.01,
+  "auroc_vs_ood": {
+    "synthetic": 0.997565274151436,
+    "cifar10": 0.9995352480417755,
+    "flowers102": 0.9974138381201045
+  },
+  "image_size": 224,
+  "n_train": 7002,
+  "n_val": 1532,
+  "n_test": 1481,
+  "levels": {
+    "Lenient": {
+      "limit": 4863.510838683456,
+      "accepted_test_images": 0.9918973666441594,
+      "rejected": {
+        "synthetic": 0.904,
+        "cifar10": 0.992,
+        "flowers102": 0.872
+      }
+    },
+    "Standard": {
+      "limit": 4215.513739920427,
+      "accepted_test_images": 0.9824442943956786,
+      "rejected": {
+        "synthetic": 0.946,
+        "cifar10": 1.0,
+        "flowers102": 0.96
+      }
+    },
+    "Strict": {
+      "limit": 3091.2536854718937,
+      "accepted_test_images": 0.937204591492235,
+      "rejected": {
+        "synthetic": 0.994,
+        "cifar10": 1.0,
+        "flowers102": 1.0
+      }
+    }
+  }
+}
