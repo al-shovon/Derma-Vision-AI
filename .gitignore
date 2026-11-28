@@ -26,3 +26,5 @@ Thumbs.db
 # Scratch outputs (the final models/ folder is tracked on purpose)
 test_run/
 models_*/
+gate_out/
+ood_downloads/

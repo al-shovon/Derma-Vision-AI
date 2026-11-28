@@ -83,6 +83,19 @@ def predict(model, x):
         return model(x).softmax(dim=1)[0].cpu().numpy()
 
 
+def analyze(model, x):
+    """One forward pass for an image tensor [1, 3, H, W].
+
+    Returns (class probabilities, pooled feature vector), both numpy. The feature vector is what
+    the skin-image check (skingate.py) compares with the training images.
+    """
+    model.eval()
+    with torch.no_grad():
+        pooled = torch.flatten(model.pool(model.forward_features(x)), 1)
+        probs = model.head(pooled).softmax(dim=1)
+    return probs[0].cpu().numpy(), pooled[0].cpu().numpy().astype(np.float64)
+
+
 def grad_cam(model, x, class_idx=None):
     """Grad-CAM (Selvaraju et al., 2017) for one image tensor x of shape [1, 3, H, W].
 
