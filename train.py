@@ -25,7 +25,7 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 from tqdm import tqdm
 
-from dermavision import CLASS_CODES, IMAGENET_MEAN, IMAGENET_STD, DermaNet, eval_transform
+from dermavision import CLASS_CODES, FEATURE_DIMS, IMAGENET_MEAN, IMAGENET_STD, DermaNet, eval_transform
 
 LABELS = list(range(len(CLASS_CODES)))
 
@@ -189,6 +189,7 @@ def main():
     ap.add_argument("--batch_size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--img_size", type=int, default=224)
+    ap.add_argument("--arch", default="efficientnet_b0", choices=sorted(FEATURE_DIMS), help="backbone network")
     ap.add_argument("--patience", type=int, default=6, help="stop after this many epochs without improvement")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
@@ -200,7 +201,7 @@ def main():
     use_amp = device.type == "cuda"  # mixed precision: faster and lighter on GPU
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    print(f"Device: {device}")
+    print(f"Device: {device} | architecture: {args.arch} | image size: {args.img_size}")
 
     # 1) data: lesion-level split
     df = load_metadata(Path(args.data_dir))
@@ -221,7 +222,7 @@ def main():
     counts = np.bincount(train_df["label"], minlength=len(CLASS_CODES))
     class_weights = torch.tensor((counts.sum() / (len(counts) * counts)) ** 0.5, dtype=torch.float32)
     criterion = nn.CrossEntropyLoss(weight=class_weights.to(device), label_smoothing=0.05)
-    model = DermaNet(len(CLASS_CODES), pretrained=not args.no_pretrained).to(device)
+    model = DermaNet(len(CLASS_CODES), pretrained=not args.no_pretrained, arch=args.arch).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -241,7 +242,7 @@ def main():
         if va_f1 > best_f1:
             best_f1, bad_epochs = va_f1, 0
             torch.save({"state_dict": model.state_dict(), "class_names": CLASS_CODES,
-                        "img_size": args.img_size, "arch": "efficientnet_b0"}, ckpt_path)
+                        "img_size": args.img_size, "arch": args.arch}, ckpt_path)
         else:
             bad_epochs += 1
             if bad_epochs >= args.patience:
@@ -261,6 +262,8 @@ def main():
     report = classification_report(y_true, y_pred, labels=LABELS, target_names=CLASS_CODES,
                                    output_dict=True, zero_division=0)
     metrics = {
+        "arch": args.arch,
+        "img_size": args.img_size,
         "n_test_images": int(len(y_true)),
         "accuracy": float((y_pred == y_true).mean()),
         "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),

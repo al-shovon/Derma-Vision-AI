@@ -8,8 +8,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from matplotlib import colormaps
 from PIL import Image
+from torchvision import models as tv_models
 from torchvision import transforms
-from torchvision.models import EfficientNet_B0_Weights, efficientnet_b0
 
 # HAM10000 diagnosis codes. Alphabetical order = label index used everywhere.
 CLASS_CODES = ["akiec", "bcc", "bkl", "df", "mel", "nv", "vasc"]
@@ -35,19 +35,35 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
-class DermaNet(nn.Module):
-    """EfficientNet-B0 backbone + dropout + linear classifier.
+# Number of channels in the last feature map of each supported backbone.
+FEATURE_DIMS = {"efficientnet_b0": 1280, "efficientnet_b1": 1280, "efficientnet_b2": 1408,
+                "efficientnet_b3": 1536, "densenet121": 1024}
 
-    forward() is split in two so Grad-CAM can read the last convolutional
-    feature map directly (no hooks needed).
+
+def build_backbone(arch, pretrained=True):
+    """Convolutional feature extractor (everything before global pooling) of a torchvision network."""
+    if arch not in FEATURE_DIMS:
+        raise ValueError(f"Unsupported architecture '{arch}'. Choose one of {sorted(FEATURE_DIMS)}.")
+    net = getattr(tv_models, arch)(weights="DEFAULT" if pretrained else None)
+    if arch.startswith("densenet"):
+        return nn.Sequential(net.features, nn.ReLU())  # torchvision applies this ReLU inside forward()
+    return net.features  # EfficientNet
+
+
+class DermaNet(nn.Module):
+    """CNN backbone (EfficientNet or DenseNet) + global pooling + dropout + linear classifier.
+
+    forward() is split in two so Grad-CAM can read the last convolutional feature map directly
+    (no hooks needed). The layer names (features, pool, head) are identical for every architecture,
+    so checkpoints written before the ensemble was added (EfficientNet-B0) still load unchanged.
     """
 
-    def __init__(self, num_classes=len(CLASS_CODES), pretrained=True, dropout=0.3):
+    def __init__(self, num_classes=len(CLASS_CODES), pretrained=True, dropout=0.3, arch="efficientnet_b0"):
         super().__init__()
-        weights = EfficientNet_B0_Weights.IMAGENET1K_V1 if pretrained else None
-        self.features = efficientnet_b0(weights=weights).features  # -> (B, 1280, H/32, W/32)
+        self.arch = arch
+        self.features = build_backbone(arch, pretrained)  # -> (B, C, H/32, W/32)
         self.pool = nn.AdaptiveAvgPool2d(1)
-        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(1280, num_classes))
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(FEATURE_DIMS[arch], num_classes))
 
     def forward_features(self, x):
         return self.features(x)
@@ -71,7 +87,7 @@ def eval_transform(img_size=224):
 def load_checkpoint(path, device="cpu"):
     """Return (model, class_names, img_size) from a checkpoint written by train.py."""
     ckpt = torch.load(path, map_location=device, weights_only=True)
-    model = DermaNet(len(ckpt["class_names"]), pretrained=False)
+    model = DermaNet(len(ckpt["class_names"]), pretrained=False, arch=ckpt.get("arch", "efficientnet_b0"))
     model.load_state_dict(ckpt["state_dict"])
     return model.to(device).eval(), ckpt["class_names"], ckpt["img_size"]
 

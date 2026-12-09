@@ -28,7 +28,7 @@ Skin cancer is most treatable when it is found early. Dermatologists examine sus
 
 Give the app one dermoscopic image. It first checks that the upload really looks like a dermoscopic skin-lesion image and rejects anything else (objects, animals, documents, screenshots, ordinary photos). If the image passes, it returns:
 
-- **A predicted lesion class** (one of seven) with a risk group: benign, pre-malignant or malignant.
+- **A predicted lesion class** (one of seven) with a risk group: benign, pre-malignant or malignant. The prediction combines several networks (an ensemble) for higher accuracy.
 - **A confidence score** and the full probability table, so you can see how sure or unsure the model is.
 - **A Grad-CAM heatmap** showing which parts of the image pushed the model toward its answer.
 - **Warnings** when the confidence is low or the image is very small.
@@ -80,7 +80,7 @@ flowchart LR
     B --> C["EfficientNet-B0<br/>fine-tuned on HAM10000"]
     C --> G{"Skin-image check<br/>close to the training images?"}
     G -- "no" --> R["Rejected with<br/>an explanation"]
-    G -- "yes" --> D["7 class probabilities"]
+    G -- "yes" --> D["Ensemble of networks<br/>(+ test-time augmentation)<br/>7 class probabilities"]
     D --> E["Predicted class<br/>and confidence"]
     G -- "yes" --> F["Grad-CAM"]
     F --> H2["Heatmap overlay"]
@@ -92,8 +92,8 @@ flowchart LR
 1. **Quick checks.** Images that are tiny or blank are rejected immediately.
 2. **Preprocess and extract features.** The image is resized and normalised exactly as during training and passed through EfficientNet-B0, a small convolutional network pre-trained on ImageNet and fine-tuned on HAM10000.
 3. **Skin-image check.** The app measures how far the image's features are from those of the training images. Images that are too far away (objects, animals, documents, screenshots, ordinary photos) are rejected. See [Input check](#input-check).
-4. **Classify.** The network separates seven lesion types.
-5. **Explain.** Grad-CAM takes the network's last convolutional feature maps, weights each one by how much it raised the predicted class's score, and paints the result over the image.
+4. **Classify.** An ensemble of networks (see [Ensemble learning](#ensemble-learning)) separates seven lesion types. Their class probabilities are averaged, optionally over flipped and rotated copies of the image.
+5. **Explain.** Grad-CAM takes each network's last convolutional feature maps, weights each one by how much it raised the predicted class's score, averages the maps of the networks, and paints the result over the image.
 6. **Present.** The Streamlit app shows the prediction, confidence, probability table and heatmap, with plain-language warnings.
 
 <details>
@@ -150,6 +150,40 @@ It writes `gate.npz` and `gate_report.json` to `gate_out/`; copy both into `mode
 
 </details>
 
+## Ensemble learning
+
+One network can be confidently wrong in a way another network is not. DermaVision AI therefore combines several networks, which usually improves accuracy and macro-F1 over any single one:
+
+| Network | Why it is included |
+|---|---|
+| EfficientNet-B0 (224 px) | The original model. It also provides the features for the input check |
+| DenseNet-121 (224 px) | A different architecture, so its mistakes differ |
+| EfficientNet-B2 (260 px) | A larger EfficientNet that sees the image at a higher resolution |
+
+- **Soft voting.** The app averages the class probabilities of the networks, using weights chosen on the validation split.
+- **Test-time augmentation (TTA).** Each network's prediction is averaged over flipped (4 views) or flipped and rotated (8 views) copies of the image. Dermoscopic images have no canonical orientation, so every copy is a valid view of the same lesion. The sidebar lets visitors switch it off, because more views are slower.
+- **No peeking at the test set.** The weights and the TTA mode are chosen on the validation split only. The test split is used once, for the numbers in [`models/ensemble_metrics.json`](models/ensemble_metrics.json).
+- **Ensemble Grad-CAM.** The heatmap in the app is the average of the networks' Grad-CAM maps.
+
+![Single networks and the ensemble on the test set](models/ensemble_comparison.png)
+
+<details>
+<summary><b>Build the ensemble yourself</b></summary>
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/al-shovon/Derma-Vision-AI/blob/main/DermaVision_Ensemble_Colab.ipynb)
+
+Or from the command line, with HAM10000 downloaded (see [Train your own model](#train-your-own-model)):
+
+```bash
+python train.py --data_dir /path/to/HAM10000 --arch densenet121 --out_dir ensemble_work/densenet121
+python train.py --data_dir /path/to/HAM10000 --arch efficientnet_b2 --img_size 260 --out_dir ensemble_work/efficientnet_b2
+python eval_ensemble.py --data_dir /path/to/HAM10000 --out_dir ensemble_out --member EfficientNet-B0=models/dermavision_best.pt --member DenseNet-121=ensemble_work/densenet121/dermavision_best.pt --member EfficientNet-B2=ensemble_work/efficientnet_b2/dermavision_best.pt
+```
+
+`train.py --arch` accepts `efficientnet_b0` to `efficientnet_b3` and `densenet121`. `eval_ensemble.py` writes `ensemble.json`, an `ensemble/` folder with the checkpoints, `ensemble_metrics.json` and two figures to `--out_dir`; copy them into `models/`. The first `--member` is the primary network, the one the input check was fitted on. Without `models/ensemble.json` the app simply uses `models/dermavision_best.pt` alone.
+
+</details>
+
 ## The seven classes
 
 | Code | Lesion type | Risk group | Images in HAM10000 |
@@ -172,7 +206,7 @@ The model is evaluated **once**, on a held-out test split made of lesions it nev
 |---|---|
 | ![Training and validation loss and macro-F1 per epoch](models/training_curves.png) | ![Confusion matrix on the test set](models/confusion_matrix.png) |
 
-The exact numbers (accuracy, balanced accuracy, macro-F1, macro-AUC and per-class precision, recall and F1) are in [`models/metrics.json`](models/metrics.json). When you read them, look first at the recall of the three cancer-related classes (`mel`, `bcc`, `akiec`) and at how often melanoma is mistaken for a common mole.
+The exact numbers (accuracy, balanced accuracy, macro-F1, macro-AUC and per-class precision, recall and F1) are in [`models/metrics.json`](models/metrics.json). When you read them, look first at the recall of the three cancer-related classes (`mel`, `bcc`, `akiec`) and at how often melanoma is mistaken for a common mole. The ensemble is evaluated in the same way; its numbers are in [`models/ensemble_metrics.json`](models/ensemble_metrics.json) and its confusion matrix is `models/ensemble_confusion_matrix.png`.
 
 ## Run it on your computer
 
@@ -227,7 +261,7 @@ Open the notebook, choose **Runtime > Change runtime type > T4 GPU**, and run th
 > [!NOTE]
 > Free Colab does not guarantee a GPU or a session length, so keep the tab open while training. `train.py` cannot resume an interrupted run; if the session dies, start the training cell again.
 
-After training, fit the [input check](#input-check) with the second notebook.
+After training, fit the [input check](#input-check) with the second notebook. To raise accuracy further, build an [ensemble](#ensemble-learning) with the third.
 
 <details>
 <summary><b>Run training from the command line</b></summary>
@@ -276,24 +310,33 @@ Outputs in `--out_dir`: `dermavision_best.pt`, `metrics.json`, `history.json`, `
 
 ```text
 Derma-Vision-AI/
-├── app.py                        # Streamlit app: upload, input check, prediction, Grad-CAM
-├── train.py                      # lesion-level split, training, evaluation, plots
-├── dermavision.py                # shared code: classes, EfficientNet-B0 model, Grad-CAM
-├── skingate.py                   # input check: quick tests and the out-of-distribution gate
-├── fit_gate.py                   # fits the input check on the trained model
-├── DermaVision_Colab.ipynb       # one-click Colab notebook for training
-├── DermaVision_Gate_Colab.ipynb  # Colab notebook that fits the input check
+├── app.py                           # Streamlit app: upload, input check, ensemble prediction, Grad-CAM
+├── train.py                         # lesion-level split, training (--arch), evaluation, plots
+├── dermavision.py                   # shared code: classes, networks (EfficientNet, DenseNet), Grad-CAM
+├── ensemble.py                      # ensemble inference: loading, test-time augmentation, averaged Grad-CAM
+├── ensembling.py                    # chooses ensemble weights and augmentation on validation data
+├── eval_ensemble.py                 # evaluates the networks and builds the ensemble
+├── skingate.py                      # input check: quick tests and the out-of-distribution gate
+├── fit_gate.py                      # fits the input check on the trained model
+├── DermaVision_Colab.ipynb          # one-click Colab notebook for training
+├── DermaVision_Ensemble_Colab.ipynb # Colab notebook that trains the extra networks and builds the ensemble
+├── DermaVision_Gate_Colab.ipynb     # Colab notebook that fits the input check
 ├── requirements.txt
-├── .streamlit/config.toml        # theme and server settings
+├── .streamlit/config.toml           # theme and server settings
 └── models/
-    ├── dermavision_best.pt       # trained weights (best validation macro-F1)
-    ├── gate.npz                  # fitted input check
-    ├── gate_report.json          # how well the input check works
-    ├── metrics.json              # test-set results
-    ├── history.json              # per-epoch loss and F1
+    ├── dermavision_best.pt          # primary network (EfficientNet-B0)
+    ├── ensemble.json                # ensemble members, weights and test-time augmentation
+    ├── ensemble/                    # checkpoints of all ensemble members
+    ├── ensemble_metrics.json        # ensemble results on the test set
+    ├── ensemble_comparison.png
+    ├── ensemble_confusion_matrix.png
+    ├── gate.npz                     # fitted input check
+    ├── gate_report.json             # how well the input check works
+    ├── metrics.json                 # test-set results of the primary network
+    ├── history.json                 # per-epoch loss and F1
     ├── training_curves.png
     ├── confusion_matrix.png
-    └── samples/                  # a few held-out test images for the demo
+    └── samples/                     # a few held-out test images for the demo
 ```
 
 ## Design decisions
@@ -308,6 +351,7 @@ Derma-Vision-AI/
 - **Honest explanations.** Grad-CAM is shown as "where the model looked", not as proof that its reasoning is right.
 - **Safety by default.** The app always shows the disclaimer, warns on low confidence, and adds a "cannot rule out skin cancer" note even to benign predictions.
 - **Reject what the model was not built for.** A classifier answers confidently for any input, so uploads that do not resemble the training images are refused before any prediction is made.
+- **Combine networks, and choose on validation data.** An ensemble of different architectures reduces the chance that one network's blind spot decides the answer. The weights and the test-time augmentation mode are picked on the validation split, and a cheaper option is kept unless a costlier one clearly helps.
 
 </details>
 
@@ -315,6 +359,7 @@ Derma-Vision-AI/
 
 - **One dataset.** The model learned from HAM10000 only. HAM10000 was collected mostly at two sites (Austria and Australia) and probably under-represents darker skin tones, so performance on other populations, cameras and clinics is unknown.
 - **Dermoscopy only.** Ordinary phone photos look very different and give unreliable results.
+- **Ensembles cost time and share biases.** Networks trained on the same data can share the same blind spots, and the ensemble is slower than a single network on a CPU.
 - **The input check is a filter, not a guarantee.** It can wrongly reject unusual dermoscopic images, and it can accept an odd image that happens to look similar to the training data.
 - **Confidence is not probability.** The score is a softmax output, not a calibrated chance of disease.
 - **Heatmaps can mislead.** Grad-CAM can highlight artefacts such as rulers, ink marks or image borders. It shows correlation, not causation.
@@ -390,7 +435,8 @@ The code is MIT-licensed, but the HAM10000 dataset is CC BY-NC 4.0, which allows
 - [x] Public live demo
 - [x] Input check that rejects non-skin images
 - [ ] Calibrated confidence (temperature scaling)
-- [ ] Ablations: image size, larger backbones, test-time augmentation
+- [x] Ensemble of networks with test-time augmentation
+- [ ] Ablations: image size and more backbones
 - [ ] Evaluation on external data and across skin tones
 
 ## Acknowledgements and citations
@@ -398,6 +444,7 @@ The code is MIT-licensed, but the HAM10000 dataset is CC BY-NC 4.0, which allows
 - **Dataset:** HAM10000, by Tschandl, Rosendahl and Kittler. Available on [Kaggle](https://www.kaggle.com/datasets/kmader/skin-cancer-mnist-ham10000) and on the [Harvard Dataverse](https://doi.org/10.7910/DVN/DBW86T). Licence: CC BY-NC 4.0, so credit the authors and use it non-commercially.
 - **EfficientNet:** Tan and Le, [*EfficientNet: Rethinking Model Scaling for Convolutional Neural Networks*](https://arxiv.org/abs/1905.11946), ICML 2019.
 - **Grad-CAM:** Selvaraju et al., [*Grad-CAM: Visual Explanations from Deep Networks via Gradient-Based Localization*](https://arxiv.org/abs/1610.02391), ICCV 2017.
+- **DenseNet:** Huang et al., [*Densely Connected Convolutional Networks*](https://arxiv.org/abs/1608.06993), CVPR 2017.
 - Built with PyTorch, torchvision, scikit-learn, Matplotlib and Streamlit, and trained on Google Colab.
 
 <details>

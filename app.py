@@ -9,14 +9,15 @@ import streamlit as st
 import torch
 from PIL import Image, ImageOps
 
-from dermavision import (CLASS_INFO, analyze, eval_transform, grad_cam, load_checkpoint,
-                         overlay_heatmap)
+from dermavision import CLASS_INFO, overlay_heatmap
+from ensemble import TTA_LABELS, ensemble_analyze, ensemble_gradcam, load_ensemble
 from skingate import SkinImageGate, quality_check
 
 ROOT = Path(__file__).parent
 MODEL_PATH = ROOT / "models" / "dermavision_best.pt"
 METRICS_PATH = ROOT / "models" / "metrics.json"
 GATE_PATH = ROOT / "models" / "gate.npz"
+ENSEMBLE_METRICS_PATH = ROOT / "models" / "ensemble_metrics.json"
 SAMPLES_DIR = ROOT / "models" / "samples"
 RISK_COLOR = {"Malignant": "#C5362D", "Pre-malignant": "#C77700", "Benign": "#2E8B57"}
 
@@ -42,10 +43,10 @@ st.markdown(
 
 
 @st.cache_resource(show_spinner="Loading model...")
-def get_model():
+def get_ensemble():
+    """All prediction networks: the members listed in models/ensemble.json, or just dermavision_best.pt."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model, class_names, img_size = load_checkpoint(MODEL_PATH, device)
-    return model, class_names, img_size, device
+    return load_ensemble(ROOT / "models", device)
 
 
 @st.cache_resource(show_spinner=False)
@@ -53,42 +54,6 @@ def get_gate():
     """The fitted skin-image check, or None if models/gate.npz has not been added yet."""
     return SkinImageGate.load(GATE_PATH) if GATE_PATH.exists() else None
 
-
-# --------------------------------------------------------------- sidebar
-gate = get_gate()
-with st.sidebar:
-    st.header("Settings")
-    show_cam = st.toggle("Show Grad-CAM explanation", value=True)
-    alpha = st.slider("Heatmap strength", 0.2, 1.0, 0.6, 0.05, disabled=not show_cam)
-    threshold = st.slider("Warn when confidence is below", 0.30, 0.90, 0.60, 0.05, format="%.2f")
-    if gate is not None:
-        levels = list(gate.thresholds)
-        strictness = st.select_slider(
-            "Skin-image check", options=levels, value="Standard" if "Standard" in levels else levels[0],
-            help="How closely an upload must resemble the dermoscopic training images. "
-                 "Lenient accepts more borderline images; Strict rejects more.")
-    else:
-        strictness = None
-        st.info("The skin-image check is off because `models/gate.npz` was not found.")
-    st.divider()
-    with st.expander("About the model"):
-        st.write("EfficientNet-B0 fine-tuned on HAM10000: 10,015 dermoscopic images in 7 lesion classes. "
-                 "Trained with a lesion-level train/validation/test split and a class-weighted loss. "
-                 "Uploads that do not look like dermoscopic skin-lesion images are rejected before any prediction.")
-        if METRICS_PATH.exists():
-            m = json.loads(METRICS_PATH.read_text())
-            st.write(f"Held-out test set: {m['n_test_images']} images")
-            st.dataframe(
-                pd.DataFrame({"Metric": ["Accuracy", "Balanced accuracy", "Macro F1", "Macro AUC"],
-                              "Value": [m["accuracy"], m["balanced_accuracy"], m["macro_f1"], m["macro_auc_ovr"]]}),
-                hide_index=True, column_config={"Value": st.column_config.NumberColumn(format="%.3f")})
-            st.dataframe(
-                pd.DataFrame({"Class": list(m["per_class"]),
-                              "Recall": [v["recall"] for v in m["per_class"].values()],
-                              "F1": [v["f1-score"] for v in m["per_class"].values()]}),
-                hide_index=True,
-                column_config={"Recall": st.column_config.NumberColumn(format="%.2f"),
-                               "F1": st.column_config.NumberColumn(format="%.2f")})
 
 # ------------------------------------------------------------------ page
 st.markdown(
@@ -104,6 +69,64 @@ if not MODEL_PATH.exists():
     st.error(f"Model file not found at `models/{MODEL_PATH.name}`. "
              "Run train.py first, then copy the `models` folder next to app.py.")
     st.stop()
+
+try:
+    ens = get_ensemble()
+except Exception as e:  # missing or incompatible checkpoint
+    st.error(f"The model could not be loaded: {e}")
+    st.stop()
+gate = get_gate()
+
+# --------------------------------------------------------------- sidebar
+with st.sidebar:
+    st.header("Settings")
+    show_cam = st.toggle("Show Grad-CAM explanation", value=True)
+    alpha = st.slider("Heatmap strength", 0.2, 1.0, 0.6, 0.05, disabled=not show_cam)
+    threshold = st.slider("Warn when confidence is below", 0.30, 0.90, 0.60, 0.05, format="%.2f")
+    if gate is not None:
+        levels = list(gate.thresholds)
+        strictness = st.select_slider(
+            "Skin-image check", options=levels, value="Standard" if "Standard" in levels else levels[0],
+            help="How closely an upload must resemble the dermoscopic training images. "
+                 "Lenient accepts more borderline images; Strict rejects more.")
+    else:
+        strictness = None
+        st.info("The skin-image check is off because `models/gate.npz` was not found.")
+    default_label = next(label for label, mode in TTA_LABELS.items() if mode == ens["tta"])
+    tta_label = st.select_slider(
+        "Test-time augmentation", options=list(TTA_LABELS), value=default_label,
+        help="Averages the prediction over flipped and rotated copies of the image. "
+             "More views can improve accuracy but make the analysis slower.")
+    tta_mode = TTA_LABELS[tta_label]
+    st.divider()
+    with st.expander("About the model"):
+        member_names = [mem["name"] for mem in ens["members"]]
+        if len(member_names) > 1:
+            st.write(f"An ensemble of {len(member_names)} networks ({', '.join(member_names)}) fine-tuned on "
+                     "HAM10000: 10,015 dermoscopic images in 7 lesion classes. The prediction is the weighted "
+                     "average of their class probabilities.")
+        else:
+            st.write("EfficientNet-B0 fine-tuned on HAM10000: 10,015 dermoscopic images in 7 lesion classes.")
+        st.write("Trained with a lesion-level train/validation/test split and a class-weighted loss. "
+                 "Uploads that do not look like dermoscopic skin-lesion images are rejected before any prediction.")
+        m = None
+        if len(member_names) > 1 and ENSEMBLE_METRICS_PATH.exists():
+            m = json.loads(ENSEMBLE_METRICS_PATH.read_text())["chosen"]["test"]
+        elif METRICS_PATH.exists():
+            m = json.loads(METRICS_PATH.read_text())
+        if m is not None:
+            st.write(f"Held-out test set: {m['n_test_images']} images")
+            st.dataframe(
+                pd.DataFrame({"Metric": ["Accuracy", "Balanced accuracy", "Macro F1", "Macro AUC"],
+                              "Value": [m["accuracy"], m["balanced_accuracy"], m["macro_f1"], m["macro_auc_ovr"]]}),
+                hide_index=True, column_config={"Value": st.column_config.NumberColumn(format="%.3f")})
+            st.dataframe(
+                pd.DataFrame({"Class": list(m["per_class"]),
+                              "Recall": [v["recall"] for v in m["per_class"].values()],
+                              "F1": [v["f1-score"] for v in m["per_class"].values()]}),
+                hide_index=True,
+                column_config={"Recall": st.column_config.NumberColumn(format="%.2f"),
+                               "F1": st.column_config.NumberColumn(format="%.2f")})
 
 left, right = st.columns([1, 1.15], gap="large")
 
@@ -150,9 +173,8 @@ ok, reason = quality_check(image)
 if not ok:
     reject("This image can't be analysed.", reason)
 
-model, class_names, img_size, device = get_model()
-x = eval_transform(img_size)(image).unsqueeze(0).to(device)
-probs, feats = analyze(model, x)
+class_names = ens["class_names"]
+probs, feats = ensemble_analyze(ens, image, tta_mode)
 
 if gate is not None:
     accepted, score, limit = gate.check(feats, strictness)
@@ -211,14 +233,15 @@ if show_cam:
     st.subheader("Why this prediction?")
     target = st.selectbox("Class to explain", class_names, index=top,
                           format_func=lambda c: f"{CLASS_INFO[c]['name']} ({c})")
-    cam, _, _ = grad_cam(model, x, class_names.index(target))
+    cam = ensemble_gradcam(ens, image, class_names.index(target))
     heat, overlay = overlay_heatmap(image, cam, alpha)
     g1, g2, g3 = st.columns(3)
     g1.image(image, caption="Input")
     g2.image(heat, caption="Grad-CAM heatmap")
     g3.image(overlay, caption="Overlay")
-    st.caption("Warm colours mark the regions that raised the score of the selected class. "
-               "The map shows where the model looked, not whether its reasoning is correct.")
+    st.caption("Warm colours mark the regions that raised the score of the selected class"
+               + (f", averaged over the {len(ens['members'])} networks" if len(ens["members"]) > 1 else "")
+               + ". The map shows where the model looked, not whether its reasoning is correct.")
     buffer = io.BytesIO()
     overlay.save(buffer, format="PNG")
     st.download_button("Download overlay as PNG", data=buffer.getvalue(),
